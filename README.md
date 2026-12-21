@@ -2,4 +2,5 @@
 CHESS ENGINE
 ## Build
 make dist 
-**Estimated strength:** ~3550–3600 
+## Estimated strength:** ~3500–3600 
+##NNUE:** Trained on Lc0 data
