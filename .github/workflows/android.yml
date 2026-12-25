@@ -1,0 +1,88 @@
+name: Build Pristine Android ARM64 NEON (API 24)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'pristine.c'
+      - 'net.bin'
+      - 'Makefile'
+      - 'tools/build-android-arm64.sh'
+      - '.github/workflows/android.yml'
+  pull_request:
+    paths:
+      - 'pristine.c'
+      - 'net.bin'
+      - 'Makefile'
+      - 'tools/build-android-arm64.sh'
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  android-arm64:
+    name: Android ARM64 NEON API 24
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install Android NDK r27c
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
+
+      - name: Build Android ARM64 executable
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: bash tools/build-android-arm64.sh
+
+      - name: Upload Android ARM64 NEON executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: Pristine-Android-ARM64-NEON-API24
+          path: dist/pristine-android-arm64-neon
+          if-no-files-found: error
+          retention-days: 30
+
+  native-arm64-test:
+    name: Native ARM64 NEON compile and UCI test
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Verify original NNUE asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(wc -c < net.bin | tr -d ' ')" = "1579072"
+          echo "d0414f4c25d7a3d84f7032c25bd9ce659f08d5c670c662f8fd198f14d61ab45c  net.bin" | sha256sum --check
+
+      - name: Compile native ARM64 NEON test binary
+        run: |
+          cc -std=c17 -O3 -march=armv8-a+simd -mtune=generic \
+            -Wall -Wextra -Wshadow -Wformat=2 -pthread \
+            -DNET_FILE='"net.bin"' -fno-strict-aliasing \
+            pristine.c -o pristine-arm64-native -pthread -lm
+
+      - name: Test UCI handshake and search
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf 'uci\nisready\nposition startpos moves e2e4 e7e5\ngo depth 4\n'
+            sleep 5
+            printf 'quit\n'
+          } | timeout 20s ./pristine-arm64-native | tee uci-test.log
+          grep -q '^uciok$' uci-test.log
+          grep -q '^readyok$' uci-test.log
+          grep -q '^bestmove ' uci-test.log
+
+      - name: Test search benchmark
+        run: |
+          timeout 90s ./pristine-arm64-native bench 5 | tee bench-test.log
+          grep -Eq '^bench nodes [1-9][0-9]* ' bench-test.log
