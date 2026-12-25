@@ -38,7 +38,11 @@ static inline void *aligned_alloc_64(size_t size) {
 static inline void aligned_free_64(void *ptr) { _aligned_free(ptr); }
 #else
 static inline void *aligned_alloc_64(size_t size) {
-  return aligned_alloc(64, (size + 63u) & ~(size_t)63u);
+  void *ptr = NULL;
+  size_t rounded = (size + 63u) & ~(size_t)63u;
+  if (posix_memalign(&ptr, 64, rounded) != 0)
+    return NULL;
+  return ptr;
 }
 static inline void aligned_free_64(void *ptr) { free(ptr); }
 #endif
@@ -46,6 +50,9 @@ static inline void aligned_free_64(void *ptr) { free(ptr); }
 #include <time.h>
 #ifdef __AVX2__
 #include <immintrin.h>
+#endif
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
 #endif
 
 #define HL 1024
@@ -368,6 +375,16 @@ static inline void apply_delta_view(const int16_t *src, int16_t *dst,
           _mm256_loadu_si256((const __m256i *)(FT_W + (size_t)sf[j] * HL + i)));
     _mm256_store_si256((__m256i *)(dst + i), x);
   }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+  /* ARM NEON: eight signed 16-bit accumulator lanes per iteration. */
+  for (int i = 0; i < HL; i += 8) {
+    int16x8_t x = vld1q_s16(src + i);
+    for (int j = 0; j < na; j++)
+      x = vaddq_s16(x, vld1q_s16(FT_W + (size_t)af[j] * HL + i));
+    for (int j = 0; j < ns; j++)
+      x = vsubq_s16(x, vld1q_s16(FT_W + (size_t)sf[j] * HL + i));
+    vst1q_s16(dst + i, x);
+  }
 #else
   for (int i = 0; i < HL; i++) {
     int x = src[i];
@@ -400,8 +417,16 @@ static inline void ensure_acc(Thread *th, int ply) {
 static inline void acc_add_full(Node *nd, int col, int pt, int sq) {
   for (int v = 0; v < 2; v++) {
     const int16_t *w = FT_W + (size_t)feat_idx(v, col, pt, sq) * HL;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    for (int i = 0; i < HL; i += 8) {
+      int16x8_t a = vld1q_s16(nd->acc[v] + i);
+      int16x8_t b = vld1q_s16(w + i);
+      vst1q_s16(nd->acc[v] + i, vaddq_s16(a, b));
+    }
+#else
     for (int i = 0; i < HL; i++)
       nd->acc[v][i] = (int16_t)(nd->acc[v][i] + w[i]);
+#endif
   }
 }
 
@@ -464,6 +489,32 @@ static int eval_ply(Thread *th, int ply) {
   _mm256_storeu_si256((__m256i *)tmp, acc);
   for (int j = 0; j < 8; j++)
     sum += tmp[j];
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+  /*
+   * SCReLU output layer. Keep each four-lane accumulator separate so the
+   * signed 32-bit partial sums stay within range before widening to int64_t.
+   */
+  const int16x8_t zero = vdupq_n_s16(0);
+  const int16x8_t qa = vdupq_n_s16(QA);
+  for (int k = 0; k < 2; k++) {
+    const int16_t *a = side[k], *w = OUT_W + (ptrdiff_t)k * HL;
+    int32x4_t acc_lo = vdupq_n_s32(0);
+    int32x4_t acc_hi = vdupq_n_s32(0);
+    for (int i = 0; i < HL; i += 8) {
+      int16x8_t v = vld1q_s16(a + i);
+      int16x8_t ww = vld1q_s16(w + i);
+      v = vmaxq_s16(v, zero);
+      v = vminq_s16(v, qa);
+      int16x8_t vw = vmulq_s16(v, ww);
+      acc_lo = vmlal_s16(acc_lo, vget_low_s16(vw), vget_low_s16(v));
+      acc_hi = vmlal_s16(acc_hi, vget_high_s16(vw), vget_high_s16(v));
+    }
+    int32x4_t pair_sum = vaddq_s32(acc_lo, acc_hi);
+    int32_t lanes[4];
+    vst1q_s32(lanes, pair_sum);
+    sum += (int64_t)lanes[0] + (int64_t)lanes[1] +
+           (int64_t)lanes[2] + (int64_t)lanes[3];
+  }
 #else
   for (int k = 0; k < 2; k++) {
     const int16_t *a = side[k], *w = OUT_W + k * HL;
@@ -2287,8 +2338,8 @@ static void run_bench(int depth) {
       "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
       "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
       "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
-      "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 "
-      "10"};
+      ("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 "
+       "10")};
 
   int64_t total = 0, start = now_ms();
   int saved_threads = opt_threads;
